@@ -37,6 +37,7 @@ jobs:
         env:
           NODE_ENV: production
           DATABASE_URL: ${{ secrets.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/jobby_db?schema=public' }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY || 're_dummy_build_key' }}
         run: npm run build
 
       - name: Empaquetar servidor standalone, Prisma y recursos estáticos (release.zip)
