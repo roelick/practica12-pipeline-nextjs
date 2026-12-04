@@ -1,0 +1,498 @@
+"use server";
+
+import { getUsuarioAutenticado } from "@/lib/auth/requireUser";
+import { prisma } from "@/lib/prisma";
+import { revalidatePath } from "next/cache";
+import { z } from "zod";
+import { obtenerOCrearPerfilComunidad } from "./helpers";
+import { checkRateLimit } from "@/lib/rateLimit";
+import { crearNotificacion } from "@/lib/notificaciones/crearNotificacion";
+import { logger } from "@/lib/logger";
+
+const crearPublicacionSchema = z.object({
+    contenido: z.string().min(5, "El contenido debe tener al menos 5 caracteres").max(2000, "Máximo 2,000 caracteres"),
+    audiencia: z.enum(["COMUNIDAD_JOBY", "PUBLICA"]).default("COMUNIDAD_JOBY"),
+    vacanteId: z.number().int().positive().optional().nullable(),
+});
+
+/**
+ * Crea una publicación corporativa autorizada (solo empresas aprobadas en Fase 1).
+ */
+export async function crearPublicacionEmpresaAction(input: {
+    contenido: string;
+    audiencia?: "COMUNIDAD_JOBY" | "PUBLICA";
+    vacanteId?: number | null;
+}) {
+    try {
+        const usuario = await getUsuarioAutenticado({ rolesPermitidos: ["EMPRESA"] });
+        if (!usuario || !usuario.empresa) {
+            return { error: "Solo los representantes de empresas pueden publicar en esta fase." };
+        }
+
+        if (usuario.empresa.estatus_verificacion !== "APROBADA") {
+            return { error: "La empresa debe estar aprobada por Joby para publicar." };
+        }
+
+        const resolved = await obtenerOCrearPerfilComunidad(usuario);
+        if (!resolved) {
+            return { error: "No se pudo resolver el perfil social de la empresa." };
+        }
+
+        const parsed = crearPublicacionSchema.safeParse(input);
+        if (!parsed.success) {
+            return { error: parsed.error.issues[0]?.message || "Datos inválidos." };
+        }
+
+        // Si se incluye una vacante, verificar que pertenezca a la empresa y esté ABIERTA
+        if (parsed.data.vacanteId) {
+            const vacante = await prisma.vacante.findUnique({
+                where: { id: parsed.data.vacanteId }
+            });
+
+            if (!vacante || vacante.empresaId !== usuario.empresa.id) {
+                return { error: "La vacante especificada no pertenece a tu empresa." };
+            }
+
+            if (vacante.estatus !== "ABIERTA") {
+                return { error: "Solo puedes enlazar vacantes con estatus ABIERTA." };
+            }
+        }
+
+        const publicacion = await prisma.publicacion.create({
+            data: {
+                autorPerfilId: resolved.perfil.id,
+                creadoPorUsuarioId: usuario.id,
+                empresaId: usuario.empresa.id,
+                contenido: parsed.data.contenido.trim(),
+                audiencia: parsed.data.audiencia,
+                vacanteId: parsed.data.vacanteId || null,
+            }
+        });
+
+        revalidatePath("/comunidad");
+        revalidatePath(`/perfil-publico-empresa/${usuario.empresa.id}`);
+
+        return {
+            success: true,
+            mensaje: "Publicación creada exitosamente.",
+            publicacion
+        };
+    } catch (error: any) {
+        logger.error("Error al crear publicación:", error);
+        return { error: "Ocurrió un error al procesar la publicación." };
+    }
+}
+
+/**
+ * Retira una publicación (borrado lógico para preservar integridad y auditoría).
+ */
+export async function retirarPublicacionAction(input: {
+    publicacionId: number;
+    motivo?: string;
+}) {
+    try {
+        const usuario = await getUsuarioAutenticado();
+        if (!usuario) {
+            return { error: "No autorizado." };
+        }
+
+        const publicacion = await prisma.publicacion.findUnique({
+            where: { id: input.publicacionId },
+            include: { autorPerfil: true }
+        });
+
+        if (!publicacion) {
+            return { error: "La publicación no existe." };
+        }
+
+        // Verificar titularidad (empresa dueña) o rol ADMIN
+        const esAdmin = usuario.rol === "ADMIN";
+        const esDueno = usuario.empresa && publicacion.empresaId === usuario.empresa.id;
+
+        if (!esAdmin && !esDueno) {
+            return { error: "No tienes permisos para retirar esta publicación." };
+        }
+
+        await prisma.publicacion.update({
+            where: { id: input.publicacionId },
+            data: {
+                activa: false,
+                retiradaAt: new Date(),
+                motivoRetirada: input.motivo || (esAdmin ? "Retirada por administración" : "Retirada por el autor"),
+            }
+        });
+
+        revalidatePath("/comunidad");
+        revalidatePath(`/perfil-publico-empresa/${publicacion.empresaId}`);
+
+        return {
+            success: true,
+            mensaje: "Publicación retirada correctamente."
+        };
+    } catch (error: any) {
+        logger.error("Error al retirar publicación:", error);
+        return { error: "Ocurrió un error al retirar la publicación." };
+    }
+}
+
+/**
+ * Establece el estado de reacción (like) deseado (idempotente y atómico).
+ * Mantiene el contador materializado Publicacion.conteoReacciones.
+ */
+export async function establecerReaccionAction(input: {
+    publicacionId: number;
+    meGusta: boolean;
+}) {
+    try {
+        const usuario = await getUsuarioAutenticado();
+        if (!usuario) {
+            return { error: "Debes iniciar sesión para reaccionar a publicaciones." };
+        }
+
+        const rate = checkRateLimit(usuario.id, "reaccion");
+        if (!rate.permitido) {
+            return { error: `Demasiadas reacciones. Intenta en ${rate.reintentarEnSegundos}s.` };
+        }
+
+        const resolved = await obtenerOCrearPerfilComunidad(usuario);
+        if (!resolved) {
+            return { error: "Perfil social no disponible." };
+        }
+
+        const miPerfilId = resolved.perfil.id;
+        const { publicacionId, meGusta } = input;
+
+        const publicacion = await prisma.publicacion.findUnique({
+            where: { id: publicacionId },
+            select: { id: true, activa: true, ocultaPorModeracion: true, autorPerfilId: true, creadoPorUsuarioId: true },
+        });
+
+        if (!publicacion || !publicacion.activa || publicacion.ocultaPorModeracion) {
+            return { error: "La publicación ya no está disponible." };
+        }
+
+        const esPropiaReaccion = publicacion.creadoPorUsuarioId === usuario.id;
+
+        const resultado = await prisma.$transaction(async (tx) => {
+            if (meGusta) {
+                const existente = await tx.reaccionPublicacion.findUnique({
+                    where: {
+                        publicacionId_perfilId: { publicacionId, perfilId: miPerfilId },
+                    },
+                    select: { id: true },
+                });
+                if (existente) {
+                    const current = await tx.publicacion.findUnique({
+                        where: { id: publicacionId },
+                        select: { conteoReacciones: true },
+                    });
+                    return current?.conteoReacciones ?? 0;
+                }
+                await tx.reaccionPublicacion.create({
+                    data: { publicacionId, perfilId: miPerfilId },
+                });
+                const updated = await tx.publicacion.update({
+                    where: { id: publicacionId },
+                    data: { conteoReacciones: { increment: 1 } },
+                    select: { conteoReacciones: true },
+                });
+                if (!esPropiaReaccion) {
+                    await crearNotificacion(tx, {
+                        usuarioId: publicacion.creadoPorUsuarioId,
+                        tipo: "REACCION_PUBLICACION",
+                        titulo: "Nueva reacción en tu publicación",
+                        mensaje: "Alguien reaccionó a tu publicación.",
+                        enlace: "/comunidad",
+                        datos: { publicacionId },
+                        actorPerfilId: miPerfilId,
+                    });
+                }
+                return updated.conteoReacciones;
+            } else {
+                const { count } = await tx.reaccionPublicacion.deleteMany({
+                    where: { publicacionId, perfilId: miPerfilId },
+                });
+                if (count > 0) {
+                    const updated = await tx.publicacion.update({
+                        where: { id: publicacionId },
+                        data: { conteoReacciones: { decrement: 1 } },
+                        select: { conteoReacciones: true },
+                    });
+                    return updated.conteoReacciones;
+                }
+                const current = await tx.publicacion.findUnique({
+                    where: { id: publicacionId },
+                    select: { conteoReacciones: true },
+                });
+                return current?.conteoReacciones ?? 0;
+            }
+        });
+
+        return {
+            success: true,
+            meGusta,
+            conteoLikes: resultado,
+        };
+    } catch (error: any) {
+        logger.error("Error al reaccionar a publicación:", error);
+        return { error: "Ocurrió un error al procesar tu reacción." };
+    }
+}
+
+/**
+ * Consulta el muro comunitario paginado por cursor aplicando la política común de lectura y exclusión de bloqueos.
+ */
+export async function obtenerMuroComunidadAction(input?: {
+    filtro?: "TODO" | "SIGUIENDO" | "EMPRESAS";
+    cursor?: number;
+    limite?: number;
+}) {
+    try {
+        const usuario = await getUsuarioAutenticado();
+        const limite = input?.limite || 10;
+        const filtro = input?.filtro || "TODO";
+
+        let miPerfilId: number | null = null;
+        let perfilesBloqueadosIds: number[] = [];
+        let perfilesSeguidosIds: number[] = [];
+
+        if (usuario) {
+            const resolved = await obtenerOCrearPerfilComunidad(usuario);
+            if (resolved) {
+                miPerfilId = resolved.perfil.id;
+
+                // Obtener IDs de perfiles con bloqueo bilateral
+                const bloqueos = await prisma.bloqueo.findMany({
+                    where: {
+                        OR: [
+                            { bloqueadorPerfilId: miPerfilId },
+                            { bloqueadoPerfilId: miPerfilId },
+                        ]
+                    }
+                });
+
+                perfilesBloqueadosIds = bloqueos.map(b =>
+                    b.bloqueadorPerfilId === miPerfilId ? b.bloqueadoPerfilId : b.bloqueadorPerfilId
+                );
+
+                if (filtro === "SIGUIENDO") {
+                    const seguimientos = await prisma.seguimiento.findMany({
+                        where: { seguidorPerfilId: miPerfilId },
+                        select: { seguidoPerfilId: true }
+                    });
+                    perfilesSeguidosIds = seguimientos.map(s => s.seguidoPerfilId);
+                }
+            }
+        }
+
+        // Construir condiciones WHERE seguras
+        const whereClause: any = {
+            activa: true,
+            ocultaPorModeracion: false,
+        };
+
+        // Exclusión de bloqueos
+        if (perfilesBloqueadosIds.length > 0) {
+            whereClause.autorPerfilId = { notIn: perfilesBloqueadosIds };
+        }
+
+        // Audiencia: si no está autenticado, solo publicaciones PUBLICA
+        if (!usuario) {
+            whereClause.audiencia = "PUBLICA";
+        }
+
+        // Aplicar filtro de pestaña
+        if (filtro === "SIGUIENDO") {
+            if (perfilesSeguidosIds.length === 0) {
+                return { publicaciones: [], siguienteCursor: null };
+            }
+            whereClause.autorPerfilId = { in: perfilesSeguidosIds };
+        }
+
+        const publicaciones = await prisma.publicacion.findMany({
+            where: whereClause,
+            take: limite + 1,
+            cursor: input?.cursor ? { id: input.cursor } : undefined,
+            skip: input?.cursor ? 1 : 0,
+            orderBy: { createdAt: "desc" },
+            include: {
+                empresa: {
+                    select: {
+                        id: true,
+                        nombre_comercial: true,
+                        logo_url: true,
+                        estatus_verificacion: true,
+                    }
+                },
+                autorPerfil: {
+                    include: {
+                        estudiante: {
+                            select: {
+                                id: true,
+                                nombre: true,
+                                apellidoPaterno: true,
+                                foto_perfil_url: true,
+                                carrera: { select: { nombre: true } }
+                            }
+                        }
+                    }
+                },
+                vacante: {
+                    select: {
+                        id: true,
+                        titulo: true,
+                        modalidad: true,
+                        tipo_contrato: true,
+                        estatus: true,
+                    }
+                },
+                experiencia: {
+                    include: {
+                        empresa: {
+                            select: {
+                                id: true,
+                                nombre_comercial: true,
+                                logo_url: true,
+                                estatus_verificacion: true,
+                            }
+                        },
+                        estudiante: {
+                            select: {
+                                id: true,
+                                nombre: true,
+                                apellidoPaterno: true,
+                                apellidoMaterno: true,
+                                foto_perfil_url: true,
+                                carrera: { select: { nombre: true } }
+                            }
+                        }
+                    }
+                },
+                reacciones: miPerfilId ? {
+                    where: { perfilId: miPerfilId },
+                    select: { id: true }
+                } : false
+            }
+        });
+
+        let siguienteCursor: number | null = null;
+        if (publicaciones.length > limite) {
+            const nextItem = publicaciones.pop();
+            siguienteCursor = nextItem ? nextItem.id : null;
+        }
+
+        const formatted = publicaciones.map(p => ({
+            id: p.id,
+            contenido: p.contenido,
+            audiencia: p.audiencia,
+            createdAt: p.createdAt,
+            empresa: p.empresa,
+            autorEstudiante: p.autorPerfil?.estudiante || null,
+            vacante: p.vacante ? {
+                id: p.vacante.id,
+                titulo: p.vacante.titulo,
+                modalidad: p.vacante.modalidad,
+                tipo_contrato: p.vacante.tipo_contrato,
+                estatus: p.vacante.estatus,
+                disponible: p.vacante.estatus === "ABIERTA",
+            } : null,
+            experiencia: p.experiencia ? {
+                id: p.experiencia.id,
+                puestoFuncion: p.experiencia.puestoFuncion,
+                tipo: p.experiencia.tipo,
+                fechaInicio: p.experiencia.fechaInicio,
+                fechaFin: p.experiencia.fechaFin,
+                esActual: p.experiencia.esActual,
+                actividades: p.experiencia.actividades,
+                aportacionLogro: p.experiencia.aportacionLogro,
+                habilidades: p.experiencia.habilidades,
+                competenciasAcreditadas: p.experiencia.competenciasAcreditadas || [],
+                ratingEmpresa: p.experiencia.ratingEmpresa,
+                comentarioEmpresa: p.experiencia.comentarioEmpresa,
+                acreditadaAt: p.experiencia.acreditadaAt,
+                estatusConfirmacion: p.experiencia.estatusConfirmacion,
+                empresaNombreExterno: p.experiencia.empresaNombreExterno,
+                empresa: p.experiencia.empresa,
+                estudiante: p.experiencia.estudiante
+            } : null,
+            conteoLikes: p.conteoReacciones,
+            conteoComentarios: p.conteoComentarios,
+            dioLike: miPerfilId ? (Array.isArray(p.reacciones) && p.reacciones.length > 0) : false,
+            esMio: miPerfilId ? p.autorPerfilId === miPerfilId : false,
+        }));
+
+        return {
+            publicaciones: formatted,
+            siguienteCursor
+        };
+    } catch (error: any) {
+        logger.error("Error al obtener muro comunitario:", error);
+        return { error: "Ocurrió un error al cargar las publicaciones." };
+    }
+}
+
+/**
+ * Registra que un perfil compartió una publicación y notifica al autor.
+ * Mantiene el contador materializado Publicacion.conteoCompartidos.
+ */
+export async function compartirPublicacionAction(input: {
+    publicacionId: number;
+    plataforma: "LINK_COPIADO" | "WHATSAPP" | "FACEBOOK" | "X" | "EMAIL" | "NATIVE_SHARE" | "OTRO";
+}) {
+    try {
+        const usuario = await getUsuarioAutenticado();
+        if (!usuario) {
+            return { error: "Debes iniciar sesión para compartir." };
+        }
+
+        const rate = checkRateLimit(usuario.id, "seguimiento");
+        if (!rate.permitido) {
+            return { error: `Demasiados compartidos. Intenta en ${rate.reintentarEnSegundos}s.` };
+        }
+
+        const resolved = await obtenerOCrearPerfilComunidad(usuario);
+        if (!resolved) {
+            return { error: "Perfil social no disponible." };
+        }
+
+        const publicacion = await prisma.publicacion.findUnique({
+            where: { id: input.publicacionId },
+            select: { id: true, activa: true, ocultaPorModeracion: true, creadoPorUsuarioId: true },
+        });
+
+        if (!publicacion || !publicacion.activa || publicacion.ocultaPorModeracion) {
+            return { error: "La publicación ya no está disponible." };
+        }
+
+        await prisma.$transaction(async (tx) => {
+            await tx.compartidoPublicacion.create({
+                data: {
+                    publicacionId: input.publicacionId,
+                    actorPerfilId: resolved.perfil.id,
+                    plataforma: input.plataforma,
+                },
+            });
+            await tx.publicacion.update({
+                where: { id: input.publicacionId },
+                data: { conteoCompartidos: { increment: 1 } },
+            });
+            if (publicacion.creadoPorUsuarioId !== usuario.id) {
+                await crearNotificacion(tx, {
+                    usuarioId: publicacion.creadoPorUsuarioId,
+                    tipo: "COMPARTO_PUBLICACION",
+                    titulo: "Alguien compartió tu publicación",
+                    mensaje: "Tu publicación fue compartida.",
+                    enlace: "/comunidad",
+                    datos: { publicacionId: input.publicacionId },
+                    actorPerfilId: resolved.perfil.id,
+                });
+            }
+        });
+
+        return { success: true };
+    } catch (error: any) {
+        logger.error("Error al compartir publicación:", error);
+        return { error: "No se pudo registrar el compartido." };
+    }
+}
+

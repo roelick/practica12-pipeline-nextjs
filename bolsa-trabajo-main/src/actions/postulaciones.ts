@@ -1,0 +1,775 @@
+"use server"
+
+import { prisma } from "@/lib/prisma";
+import { getUsuarioAutenticado } from "@/lib/auth/requireUser";
+import { revalidatePath } from "next/cache";
+import { esVisibleParaEstudiantes } from "@/lib/vacanteEstatus";
+import { calcularProgresoEstudiante } from "@/lib/perfilEstudiante";
+import { construirSnapshotPerfil, construirSnapshotVacante } from "@/lib/postulaciones/snapshot";
+import { EstatusPostulacion, RolUsuario } from "@prisma/client";
+import { encodeId } from "@/lib/utils/hash";
+import { seleccionarCandidatoService } from "@/lib/postulaciones/seleccionarCandidato";
+import { transicionesPostulacionPermitidas } from "@/lib/transicionesPostulacion";
+import { limpiarIntencionPostular } from "@/lib/intentPostulacion";
+import { validarMensajePostulacion } from "@/lib/reglasPostulacion";
+import { bloquearCuentaActor, bloquearPostulacion, bloquearVacante, ejecutarTransaccionSeleccion, ErrorProcesoSeleccion } from "@/lib/postulaciones/transaccion";
+import { z } from "zod";
+
+const CINCO_MINUTOS_MS = 5 * 60 * 1000;
+const identificadorSchema = z.number().int().positive();
+const versionSchema = z.number().int().positive().optional();
+type ResultadoPostulacion =
+    | { success: true; message: string; error?: never }
+    | { error: string; success?: false; message?: never };
+
+/**
+ * 1. Postularse o editar postulación existente dentro del periodo de gracia de 5 minutos.
+ */
+export async function postularVacanteAction(formData: FormData) {
+    try {
+        const usuario = await getUsuarioAutenticado({
+            rolesPermitidos: [RolUsuario.ESTUDIANTE],
+            exigirVerificado: true,
+        });
+
+        if (!usuario || !usuario.estudiante) {
+            return { error: "Debes iniciar sesión con una cuenta de estudiante activa y verificada para postularte." };
+        }
+
+        const estudiante = usuario.estudiante;
+
+        // Regla D03: Verificar estatus académico permitido
+        if (estudiante.estatus_academico === "INACTIVO") {
+            return { error: "Tu estatus académico actual no permite enviar postulaciones." };
+        }
+
+        // Regla D02: Requisitos de perfil completo
+        const { progreso, faltantes } = calcularProgresoEstudiante(estudiante);
+        if (progreso < 100 && !estudiante.perfil_completado_at) {
+            return { error: `Tu perfil debe estar completo al 100%. Te falta: ${faltantes.join(", ")}.` };
+        }
+
+        const entrada = z.object({ vacanteId: z.coerce.number().int().positive(), opcionCV: z.enum(["perfil", "nuevo"]) }).safeParse({ vacanteId: formData.get("vacanteId"), opcionCV: formData.get("opcionCV") });
+        if (!entrada.success) {
+            return { error: "Identificador de vacante inválido." };
+        }
+        const { vacanteId, opcionCV } = entrada.data;
+
+        const vacante = await prisma.vacante.findUnique({
+            where: { id: vacanteId },
+            include: {
+                empresa: {
+                    include: {
+                        usuario: { select: { id: true, correo: true } }
+                    }
+                }
+            },
+        });
+
+        if (!vacante) {
+            return { error: "La vacante no existe o ya no está disponible." };
+        }
+
+        if (vacante.procesoConcluidoAt !== null || !esVisibleParaEstudiantes(vacante)) {
+            return {
+                error: "Esta convocatoria ya no acepta postulaciones (cerrada, pausada o vencida).",
+            };
+        }
+
+        // Verificar postulación existente
+        const postulacionExistente = await prisma.postulacion.findUnique({
+            where: {
+                estudianteId_vacanteId: { estudianteId: estudiante.id, vacanteId }
+            }
+        });
+
+        const ahora = Date.now();
+
+        if (postulacionExistente) {
+            const editableHasta = new Date(postulacionExistente.editableHasta).getTime();
+            const tiempoRestante = editableHasta - ahora;
+
+            // Si ya no está en gracia o ya fue procesada por la empresa
+            if (postulacionExistente.estatus !== EstatusPostulacion.ENVIADA && postulacionExistente.estatus !== EstatusPostulacion.CANCELADA) {
+                return { error: "La empresa ya está revisando tu postulación y no es posible editarla." };
+            }
+
+            if (tiempoRestante <= 0) {
+                return { error: "El período de gracia de 5 minutos para modificar esta postulación ha expirado." };
+            }
+        }
+
+        // Manejo del CV Snapshot
+        let cvSnapshotPath: string | null = null;
+
+        if (opcionCV === "perfil") {
+            if (!estudiante.cv_url) {
+                return { error: "No tienes un CV registrado en tu perfil. Por favor sube uno nuevo." };
+            }
+            cvSnapshotPath = estudiante.cv_url;
+        } else {
+            const nuevoCV = formData.get("nuevo_cv");
+            if (!nuevoCV || typeof nuevoCV === "string" || nuevoCV.size === 0) {
+                return { error: "Debes seleccionar un archivo PDF para tu currículum." };
+            }
+
+            // Validaciones de seguridad para el archivo
+            const MAX_SIZE = 5 * 1024 * 1024; // 5 MB
+            if (nuevoCV.size > MAX_SIZE) {
+                return { error: "El archivo excede el tamaño máximo permitido de 5 MB." };
+            }
+
+            const buffer = Buffer.from(await nuevoCV.arrayBuffer());
+            // Validar cabecera mágica de PDF (%PDF-)
+            if (buffer.length < 4 || buffer.toString("ascii", 0, 4) !== "%PDF") {
+                return { error: "El archivo proporcionado no es un PDF válido." };
+            }
+
+            const base64Data = buffer.toString("base64");
+            cvSnapshotPath = `data:application/pdf;base64,${base64Data}`;
+        }
+
+        const fueEdicion = await ejecutarTransaccionSeleccion(async (tx) => {
+            const actor = await bloquearCuentaActor(tx, { usuarioId: usuario.id, rol: RolUsuario.ESTUDIANTE });
+            if (!actor.estudiante) throw new ErrorProcesoSeleccion("No autorizado.");
+            const vacante = await bloquearVacante(tx, vacanteId);
+            if (!vacante || vacante.procesoConcluidoAt !== null || !esVisibleParaEstudiantes(vacante)) {
+                throw new ErrorProcesoSeleccion("Esta convocatoria ya no acepta postulaciones (cerrada, pausada o vencida).");
+            }
+            const estudiante = await tx.estudiante.findUnique({
+                where: { id: actor.estudiante.id },
+                include: { universidad: true, carrera: true, experiencias: true, experienciasAcreditadas: { where: { postulacionId: null } }, proyectos: true, educacion_extra: true },
+            });
+            if (!estudiante) throw new ErrorProcesoSeleccion("No autorizado.");
+            if (estudiante.estatus_academico === "INACTIVO") throw new ErrorProcesoSeleccion("Tu estatus académico actual no permite enviar postulaciones.");
+            const { progreso, faltantes } = calcularProgresoEstudiante(estudiante);
+            if (progreso < 100 && !estudiante.perfil_completado_at) {
+                throw new ErrorProcesoSeleccion(`Tu perfil debe estar completo al 100%. Te falta: ${faltantes.join(", ")}.`);
+            }
+            if (opcionCV === "perfil" && !estudiante.cv_url) throw new ErrorProcesoSeleccion("No tienes un CV registrado en tu perfil. Por favor sube uno nuevo.");
+            const existente = await tx.postulacion.findUnique({
+                where: { estudianteId_vacanteId: { estudianteId: estudiante.id, vacanteId } },
+            });
+            if (existente) await tx.$queryRaw`SELECT id FROM "Postulacion" WHERE id = ${existente.id} FOR UPDATE`;
+            const postulacion = existente ? await tx.postulacion.findUnique({ where: { id: existente.id } }) : null;
+            const ahora = new Date();
+            if (postulacion && postulacion.estatus !== EstatusPostulacion.ENVIADA && postulacion.estatus !== EstatusPostulacion.CANCELADA) {
+                throw new ErrorProcesoSeleccion("La empresa ya está revisando tu postulación y no es posible editarla.");
+            }
+            if (postulacion && postulacion.editableHasta <= ahora) throw new ErrorProcesoSeleccion("El período de gracia de 5 minutos para modificar esta postulación ha expirado.");
+            if (postulacionExistente ? (!postulacion || postulacion.version !== postulacionExistente.version) : postulacion !== null) {
+                throw new ErrorProcesoSeleccion("La postulación cambió mientras la editabas. Recarga la página.");
+            }
+            const editableHasta = postulacion?.editableHasta ?? new Date(ahora.getTime() + CINCO_MINUTOS_MS);
+            const snapshots = {
+                cv_url_snapshot: opcionCV === "perfil" ? estudiante.cv_url : cvSnapshotPath,
+                perfil_snapshot: construirSnapshotPerfil(estudiante),
+                vacante_snapshot: construirSnapshotVacante(vacante),
+            };
+            let post;
+            if (postulacion) {
+                const actualizacion = await tx.postulacion.updateMany({
+                    where: { id: postulacion.id, estudianteId: estudiante.id, vacanteId, version: postulacion.version, estatus: postulacion.estatus, editableHasta: { gt: ahora } },
+                    data: { ...snapshots, estatus: EstatusPostulacion.ENVIADA, version: { increment: 1 }, canceladaAt: null },
+                });
+                if (actualizacion.count !== 1) throw new ErrorProcesoSeleccion("La postulación cambió mientras la editabas. Recarga la página.");
+                post = { id: postulacion.id, version: postulacion.version + 1 };
+            } else {
+                post = await tx.postulacion.create({ data: {
+                    estudianteId: actor.estudiante.id,
+                    vacanteId,
+                    estatus: EstatusPostulacion.ENVIADA,
+                    editableHasta,
+                    version: 1,
+                    ...snapshots,
+                } });
+            }
+
+            // Registrar evento de auditoría
+            await tx.postulacionEvento.create({
+                data: {
+                    postulacionId: post.id,
+                    secuencia: post.version,
+                    tipo: postulacion ? "EDITADA" : "CREADA",
+                    actorRol: RolUsuario.ESTUDIANTE,
+                    actorId: usuario.id,
+                    estatusAnterior: postulacion?.estatus ?? null,
+                    estatusNuevo: EstatusPostulacion.ENVIADA,
+                    mensajePublico: postulacion
+                        ? "Postulación actualizada por el estudiante durante el período de gracia."
+                        : "Postulación enviada por el estudiante.",
+                }
+            });
+
+            // Crear o actualizar Outbox para avisar a la empresa cuando venza la gracia (Regla D01)
+            const destinatario = await tx.user.findUnique({ where: { id: vacante.empresa.usuarioId }, select: { correo: true } });
+            if (!destinatario) throw new ErrorProcesoSeleccion("La empresa ya no está disponible.");
+            const deduplicationKey = `postulacion-disponible:${post.id}`;
+            await tx.outboxEvento.upsert({
+                where: { claveDeduplicacion: deduplicationKey },
+                create: {
+                    tipo: "POSTULACION_DISPONIBLE",
+                    postulacionId: post.id,
+                    destinatarioEmail: destinatario.correo,
+                    destinatarioNombre: vacante.empresa.nombre_comercial,
+                    asunto: `Nueva postulación para: ${vacante.titulo}`,
+                    titulo: "¡Tienes una nueva postulación!",
+                    mensaje: `Un alumno ha completado su postulación para la vacante "${vacante.titulo}". Ya puedes revisar su expediente completo en tu panel.`,
+                    enlace: `/empresa/candidatos/${encodeId(vacante.id)}`,
+                    enlaceTexto: "Ver Candidatos",
+                    tipoColor: "SUCCESS",
+                    claveDeduplicacion: deduplicationKey,
+                    notBefore: editableHasta,
+                    estado: "PENDIENTE",
+                },
+                update: {
+                    notBefore: editableHasta,
+                    estado: "PENDIENTE",
+                    intentos: 0,
+                    ultimoError: null,
+                }
+            });
+            return postulacion !== null;
+        });
+
+        revalidatePath("/inicio");
+        revalidatePath("/mis-postulaciones");
+        revalidatePath(`/empresa/candidatos/${encodeId(vacanteId)}`);
+
+        await limpiarIntencionPostular();
+
+        return {
+            success: true,
+            message: fueEdicion
+                ? "¡Postulación actualizada correctamente! Puedes seguir modificándola dentro del plazo de gracia."
+                : "¡Postulación enviada con éxito! Tienes 5 minutos de gracia para hacer ajustes o cancelarla.",
+        };
+
+    } catch (error: unknown) {
+        console.error("Error postular:", error);
+        return { error: error instanceof ErrorProcesoSeleccion ? error.message : "Error al procesar la postulación." };
+    }
+}
+
+
+/**
+ * 2. Cancelar postulación de forma lógica (Regla H01 y D04).
+ */
+export async function cancelarPostulacionAction(postulacionId: number): Promise<ResultadoPostulacion> {
+    try {
+        if (!identificadorSchema.safeParse(postulacionId).success) return { error: "Identificador de postulación inválido." };
+        const usuario = await getUsuarioAutenticado({
+            rolesPermitidos: [RolUsuario.ESTUDIANTE],
+        });
+
+        if (!usuario?.estudiante) {
+            return { error: "No autorizado: Debes ser el estudiante titular de la postulación." };
+        }
+
+        const resultado = await ejecutarTransaccionSeleccion(async (tx): Promise<{ vacanteId: number } | { error: string }> => {
+            const actor = await bloquearCuentaActor(tx, { usuarioId: usuario.id, rol: RolUsuario.ESTUDIANTE });
+            const vacante = await bloquearPostulacion(tx, postulacionId);
+            const postulacion = vacante && await tx.postulacion.findUnique({
+                where: { id: postulacionId },
+                include: { vacante: true }
+            });
+
+            if (!postulacion) return { error: "Postulación no encontrada." };
+
+            // Regla H01: Verificación estricta de propiedad
+            if (!actor.estudiante || !vacante || postulacion.estudianteId !== actor.estudiante.id || postulacion.vacanteId !== vacante.id) {
+                return { error: "Acceso denegado: Esta postulación pertenece a otro estudiante." };
+            }
+
+            // Regla D01 / D05: Solo dentro de los 5 minutos de gracia
+            const editableHasta = new Date(postulacion.editableHasta).getTime();
+            const ahora = Date.now();
+
+            if (postulacion.estatus !== EstatusPostulacion.ENVIADA) {
+                return { error: "No se puede cancelar: La postulación ya no está en estado editable." };
+            }
+
+            if (ahora >= editableHasta) {
+                return { error: "Bloqueado: El tiempo de gracia de 5 minutos ha expirado." };
+            }
+
+            // Cancelación lógica transaccional
+            const updated = await tx.postulacion.updateMany({
+                where: { id: postulacionId, estudianteId: actor.estudiante.id, vacanteId: vacante.id, version: postulacion.version, estatus: EstatusPostulacion.ENVIADA, editableHasta: { gt: new Date(ahora) } },
+                data: {
+                    estatus: EstatusPostulacion.CANCELADA,
+                    canceladaAt: new Date(),
+                    version: { increment: 1 },
+                }
+            });
+            if (updated.count !== 1) throw new ErrorProcesoSeleccion("La postulación cambió. Recarga la página.");
+
+            await tx.postulacionEvento.create({
+                data: {
+                    postulacionId,
+                    secuencia: postulacion.version + 1,
+                    tipo: "CANCELADA",
+                    actorRol: RolUsuario.ESTUDIANTE,
+                    actorId: usuario.id,
+                    estatusAnterior: EstatusPostulacion.ENVIADA,
+                    estatusNuevo: EstatusPostulacion.CANCELADA,
+                    mensajePublico: "Postulación cancelada por el estudiante durante el período de gracia.",
+                }
+            });
+
+            // Si había un Outbox pendiente para avisar a la empresa, marcarlo como OMITIDO
+            await tx.outboxEvento.updateMany({
+                where: {
+                    claveDeduplicacion: `postulacion-disponible:${postulacionId}`,
+                    estado: "PENDIENTE",
+                },
+                data: {
+                    estado: "OMITIDO",
+                    ultimoError: "Cancelada por el estudiante antes del fin de gracia.",
+                }
+            });
+            return { vacanteId: postulacion.vacanteId };
+        });
+        if ("error" in resultado) return { error: resultado.error };
+
+        revalidatePath("/mis-postulaciones");
+        revalidatePath(`/empresa/candidatos/${encodeId(resultado.vacanteId)}`);
+        return { success: true, message: "Postulación cancelada correctamente." };
+
+    } catch (error: unknown) {
+        console.error("Error cancelar postulación:", error);
+        return { error: error instanceof ErrorProcesoSeleccion ? error.message : "Error al cancelar la postulación." };
+    }
+}
+
+/**
+ * 3. Reactivar una postulación cancelada dentro del mismo plazo original de 5 minutos (Regla D04).
+ */
+export async function reactivarPostulacionAction(postulacionId: number): Promise<ResultadoPostulacion> {
+    try {
+        if (!identificadorSchema.safeParse(postulacionId).success) return { error: "Identificador de postulación inválido." };
+        const usuario = await getUsuarioAutenticado({
+            rolesPermitidos: [RolUsuario.ESTUDIANTE],
+        });
+
+        if (!usuario?.estudiante) {
+            return { error: "No autorizado." };
+        }
+
+        const resultado = await ejecutarTransaccionSeleccion(async (tx): Promise<{ success: true } | { error: string }> => {
+            const actor = await bloquearCuentaActor(tx, { usuarioId: usuario.id, rol: RolUsuario.ESTUDIANTE });
+            const vacante = await bloquearPostulacion(tx, postulacionId);
+            const postulacion = vacante && await tx.postulacion.findUnique({
+                where: { id: postulacionId },
+                include: { vacante: true }
+            });
+
+            if (!postulacion) return { error: "Postulación no encontrada." };
+
+            if (!actor.estudiante || !vacante || postulacion.estudianteId !== actor.estudiante.id || postulacion.vacanteId !== vacante.id) {
+                return { error: "No autorizado para reactivar esta postulación." };
+            }
+
+            if (postulacion.estatus !== EstatusPostulacion.CANCELADA) {
+                return { error: "La postulación no está cancelada." };
+            }
+
+            const editableHasta = new Date(postulacion.editableHasta).getTime();
+            const ahora = Date.now();
+
+            if (ahora >= editableHasta) {
+                return { error: "El tiempo de gracia original de 5 minutos ha expirado. Ya no es posible reactivarla." };
+            }
+
+            if (vacante.procesoConcluidoAt !== null || !esVisibleParaEstudiantes(vacante)) {
+                return { error: "La convocatoria ya no acepta postulaciones." };
+            }
+
+            const updated = await tx.postulacion.updateMany({
+                where: { id: postulacionId, estudianteId: actor.estudiante.id, vacanteId: vacante.id, version: postulacion.version, estatus: EstatusPostulacion.CANCELADA, editableHasta: { gt: new Date(ahora) } },
+                data: {
+                    estatus: EstatusPostulacion.ENVIADA,
+                    canceladaAt: null,
+                    version: { increment: 1 },
+                }
+            });
+            if (updated.count !== 1) throw new ErrorProcesoSeleccion("La postulación cambió. Recarga la página.");
+
+            await tx.postulacionEvento.create({
+                data: {
+                    postulacionId,
+                    secuencia: postulacion.version + 1,
+                    tipo: "REACTIVADA",
+                    actorRol: RolUsuario.ESTUDIANTE,
+                    actorId: usuario.id,
+                    estatusAnterior: EstatusPostulacion.CANCELADA,
+                    estatusNuevo: EstatusPostulacion.ENVIADA,
+                    mensajePublico: "Postulación reactivada por el estudiante.",
+                }
+            });
+
+            // Reactivar evento de Outbox
+            await tx.outboxEvento.updateMany({
+                where: {
+                    claveDeduplicacion: `postulacion-disponible:${postulacionId}`,
+                },
+                data: {
+                    estado: "PENDIENTE",
+                    ultimoError: null,
+                }
+            });
+            return { success: true };
+        });
+        if ("error" in resultado) return { error: resultado.error };
+
+        revalidatePath("/mis-postulaciones");
+        return { success: true, message: "Postulación reactivada con éxito." };
+
+    } catch (error: unknown) {
+        return { error: error instanceof ErrorProcesoSeleccion ? error.message : "Error al reactivar la postulación." };
+    }
+}
+
+/**
+ * 4. Empresa registra primera lectura del expediente (Transición ENVIADA -> VISTA).
+ */
+export async function marcarPostulacionVistaAction(
+    postulacionId: number,
+    versionEsperada?: number,
+): Promise<
+    | { success: true; estatusActual: EstatusPostulacion; versionActual: number }
+    | { success: false; error: string }
+> {
+    try {
+        if (!identificadorSchema.safeParse(postulacionId).success || !versionSchema.safeParse(versionEsperada).success) return { success: false, error: "Identificador o versión de postulación inválidos." };
+        const usuario = await getUsuarioAutenticado({
+            rolesPermitidos: [RolUsuario.EMPRESA],
+        });
+
+        if (!usuario?.empresa) return { success: false, error: "No autorizado" };
+        const empresa = usuario.empresa;
+        if (empresa.estatus_verificacion !== "APROBADA") {
+            return { success: false, error: "Solo las empresas aprobadas pueden registrar la apertura del expediente." };
+        }
+
+        const resultado = await ejecutarTransaccionSeleccion(async (tx): Promise<
+            | { success: true; estatusActual: EstatusPostulacion; versionActual: number; vacanteId: number }
+            | { success: false; error: string }
+        > => {
+            const actor = await bloquearCuentaActor(tx, { usuarioId: usuario.id, rol: RolUsuario.EMPRESA });
+            const vacante = await bloquearPostulacion(tx, postulacionId);
+            if (!vacante || vacante.empresaId !== actor.empresa?.id || vacante.empresa.estatus_verificacion !== "APROBADA") {
+                return { success: false, error: "Postulación no encontrada o no pertenece a tu empresa" };
+            }
+            const postulacion = await tx.postulacion.findUnique({ where: { id: postulacionId, vacanteId: vacante.id } });
+            if (!postulacion) return { success: false, error: "Postulación no encontrada o no pertenece a tu empresa" };
+
+            // Si ya pasó el periodo de gracia y el estatus es ENVIADA, marcar como VISTA
+            const ahora = Date.now();
+            const editableHasta = new Date(postulacion.editableHasta).getTime();
+
+            if (ahora < editableHasta || postulacion.estatus === EstatusPostulacion.CANCELADA) {
+                return { success: false, error: "La postulación aún está en período de gracia o fue cancelada." };
+            }
+
+            if (postulacion.estatus !== EstatusPostulacion.ENVIADA) {
+                return { success: true, estatusActual: postulacion.estatus, versionActual: postulacion.version, vacanteId: vacante.id };
+            }
+            if (versionEsperada !== undefined && postulacion.version !== versionEsperada) {
+                return { success: false, error: "El expediente cambió mientras lo abrías. Reintenta la apertura." };
+            }
+
+            const primeraVistaAt = postulacion.primeraVistaAt ?? new Date();
+            const actualizacion = await tx.postulacion.updateMany({
+                where: { id: postulacionId, vacanteId: vacante.id, estatus: EstatusPostulacion.ENVIADA, version: postulacion.version, editableHasta: { lte: new Date(ahora) } },
+                data: {
+                    estatus: EstatusPostulacion.VISTA,
+                    primeraVistaAt,
+                    version: { increment: 1 },
+                },
+            });
+
+            if (actualizacion.count !== 1) {
+                throw new ErrorProcesoSeleccion("El expediente cambió mientras lo abrías. Reintenta la apertura.");
+            }
+
+            const versionActual = postulacion.version + 1;
+            await tx.postulacionEvento.create({
+                data: {
+                    postulacionId,
+                    secuencia: versionActual,
+                    tipo: "VISTA",
+                    actorRol: RolUsuario.EMPRESA,
+                    actorId: usuario.id,
+                    estatusAnterior: EstatusPostulacion.ENVIADA,
+                    estatusNuevo: EstatusPostulacion.VISTA,
+                    mensajePublico: "La empresa ha visualizado el expediente del candidato.",
+                }
+            });
+            return { success: true, estatusActual: EstatusPostulacion.VISTA, versionActual, vacanteId: vacante.id };
+        });
+        if (!resultado.success) return resultado;
+        revalidatePath(`/empresa/candidatos/${encodeId(resultado.vacanteId)}`);
+        revalidatePath("/mis-postulaciones");
+
+        return { success: true, estatusActual: resultado.estatusActual, versionActual: resultado.versionActual };
+    } catch (error) {
+        return { success: false, error: error instanceof ErrorProcesoSeleccion ? error.message : "Error al marcar como vista." };
+    }
+}
+
+/**
+ * 5. Empresa actualiza el estatus de la candidatura (EN_REVISION, ACEPTADA, RECHAZADA)
+ */
+export async function cambiarEstatusPostulacionAction({
+    postulacionId,
+    nuevoEstatus,
+    mensajePublico,
+    notaInterna,
+    versionEsperada,
+}: {
+    postulacionId: number;
+    nuevoEstatus: EstatusPostulacion;
+    mensajePublico?: string;
+    notaInterna?: string;
+    versionEsperada?: number;
+}): Promise<ResultadoPostulacion> {
+    try {
+        if (!identificadorSchema.safeParse(postulacionId).success || !versionSchema.safeParse(versionEsperada).success || !z.enum(EstatusPostulacion).safeParse(nuevoEstatus).success) return { error: "Identificador, estatus o versión de postulación inválidos." };
+        const usuario = await getUsuarioAutenticado({
+            rolesPermitidos: [RolUsuario.EMPRESA],
+        });
+
+        if (!usuario?.empresa) return { error: "Acceso denegado: Solo empresas aprobadas pueden calificar candidatos." };
+        const empresa = usuario.empresa;
+        if (empresa.estatus_verificacion !== "APROBADA") {
+            return { error: "Acceso denegado: Solo empresas aprobadas pueden calificar candidatos." };
+        }
+
+        const validacionMensaje = validarMensajePostulacion(mensajePublico ?? "");
+        if (!validacionMensaje.ok) {
+            return { error: validacionMensaje.mensaje };
+        }
+        const notaInternaVal = notaInterna?.trim();
+        if (notaInternaVal && notaInternaVal.length > 1000) {
+            return { error: "La nota interna supera el límite de 1000 caracteres." };
+        }
+
+        if (nuevoEstatus === EstatusPostulacion.ACEPTADA) {
+            const resSeleccion = await seleccionarCandidatoService({ postulacionId, mensajePublico: validacionMensaje.limpio, notaInterna: notaInternaVal, versionEsperada });
+            if (!resSeleccion.success) return { error: resSeleccion.error || "No fue posible seleccionar al candidato." };
+            const ruta = await prisma.postulacion.findFirst({ where: { id: postulacionId, vacante: { empresaId: empresa.id } }, select: { vacanteId: true } });
+            if (ruta) revalidatePath(`/empresa/candidatos/${encodeId(ruta.vacanteId)}`);
+            revalidatePath(`/perfil-estudiante-snapshot/${encodeId(postulacionId)}`);
+            revalidatePath("/mis-postulaciones");
+            return { success: true, message: resSeleccion.message || "Candidato seleccionado con éxito." };
+        }
+
+        const resultado = await ejecutarTransaccionSeleccion(async (tx): Promise<{ vacanteId: number } | { error: string }> => {
+            const actor = await bloquearCuentaActor(tx, { usuarioId: usuario.id, rol: RolUsuario.EMPRESA });
+            const vacante = await bloquearPostulacion(tx, postulacionId);
+            if (!vacante || vacante.empresaId !== actor.empresa?.id || vacante.empresa.estatus_verificacion !== "APROBADA") {
+                return { error: "Candidatura no encontrada o no pertenece a tu empresa." };
+            }
+            if (vacante.procesoConcluidoAt !== null) {
+                return { error: "El proceso de selección ya concluyó. Solo puedes consultar el expediente." };
+            }
+            const empresa = vacante.empresa;
+            const postulacion = await tx.postulacion.findUnique({
+                where: { id: postulacionId },
+                include: {
+                    vacante: true,
+                    estudiante: {
+                        include: {
+                            usuario: { select: { id: true, correo: true } }
+                        }
+                    }
+                }
+            });
+
+            if (!postulacion || postulacion.vacanteId !== vacante.id) {
+                return { error: "Candidatura no encontrada o no pertenece a tu empresa." };
+            }
+
+            // Regla D01: Debe haber terminado la gracia
+            if (Date.now() < new Date(postulacion.editableHasta).getTime() || postulacion.estatus === EstatusPostulacion.CANCELADA) {
+                return { error: "Esta candidatura aún no está disponible para evaluación." };
+            }
+
+            // Regla D09: ACEPTADA y RECHAZADA son finales en V1
+            if (postulacion.estatus === EstatusPostulacion.ACEPTADA || postulacion.estatus === EstatusPostulacion.RECHAZADA) {
+                return { error: "Esta candidatura ya tiene una resolución definitiva en V1 y no puede ser modificada." };
+            }
+
+            // Validar transiciones de estado permitidas (mapa compartido con la interfaz)
+            const permitidas = transicionesPostulacionPermitidas(postulacion.estatus);
+            if (!permitidas.includes(nuevoEstatus)) {
+                return { error: `Transición de estado no válida de ${postulacion.estatus} a ${nuevoEstatus}.` };
+            }
+
+            // Control de concurrencia optimista
+            if (versionEsperada !== undefined && postulacion.version !== versionEsperada) {
+                return { error: "La información de la candidatura fue actualizada por otro usuario. Por favor recarga la página." };
+            }
+
+            const ahora = new Date();
+            const esResolucionFinal = nuevoEstatus === EstatusPostulacion.RECHAZADA;
+
+            const updated = await tx.postulacion.updateMany({
+                where: { id: postulacionId, vacanteId: vacante.id, version: postulacion.version,
+                    estatus: postulacion.estatus, editableHasta: { lte: ahora },
+                    vacante: { empresaId: vacante.empresaId, procesoConcluidoAt: null } },
+                data: {
+                    estatus: nuevoEstatus,
+                    resueltaAt: esResolucionFinal ? ahora : postulacion.resueltaAt,
+                    primeraVistaAt: postulacion.primeraVistaAt || ahora,
+                    version: { increment: 1 },
+                }
+            });
+            if (updated.count !== 1) throw new ErrorProcesoSeleccion("La información de la candidatura fue actualizada por otro usuario. Por favor recarga la página.");
+
+            // 1. Guardar evento de auditoría
+            await tx.postulacionEvento.create({
+                data: {
+                    postulacionId,
+                    secuencia: postulacion.version + 1,
+                    tipo: nuevoEstatus,
+                    actorRol: RolUsuario.EMPRESA,
+                    actorId: usuario.id,
+                    estatusAnterior: postulacion.estatus,
+                    estatusNuevo: nuevoEstatus,
+                    mensajePublico: validacionMensaje.ok ? validacionMensaje.limpio : null,
+                    notaInterna: notaInternaVal ?? null,
+                }
+            });
+
+            // 2. Crear notificación interna para el estudiante
+            const titulosNotif: Record<string, string> = {
+                EN_REVISION: `Tu postulación está en revisión`,
+                ACEPTADA: `¡Felicidades! Has sido seleccionado/a`,
+                RECHAZADA: `Actualización de tu postulación`,
+            };
+
+            const tipoColor: Record<string, "GENERAL"> = {
+                EN_REVISION: "GENERAL",
+                ACEPTADA: "GENERAL",
+                RECHAZADA: "GENERAL",
+            };
+
+            await tx.notificacion.create({
+                data: {
+                    usuarioId: postulacion.estudiante.usuario.id,
+                    titulo: titulosNotif[nuevoEstatus] || `Postulación: ${nuevoEstatus}`,
+                    mensaje: validacionMensaje.ok && validacionMensaje.limpio
+                        ? validacionMensaje.limpio
+                        : `La empresa ${empresa.nombre_comercial} ha cambiado el estado de tu postulación para "${postulacion.vacante.titulo}".`,
+                    enlace: "/mis-postulaciones",
+                    tipo: tipoColor[nuevoEstatus] || "GENERAL",
+                }
+            });
+
+            // Actualizar revisión monotónica de BandejaEstado para el estudiante
+            await tx.$executeRaw`
+                INSERT INTO "BandejaEstado" ("usuarioId", "revision", "updatedAt")
+                VALUES (${postulacion.estudiante.usuario.id}, 1, NOW())
+                ON CONFLICT ("usuarioId")
+                DO UPDATE SET "revision" = "BandejaEstado"."revision" + 1, "updatedAt" = NOW()
+            `;
+
+            // 3. Crear Outbox para enviar correo al estudiante
+            const dedupKey = `postulacion-estatus:${postulacionId}:${nuevoEstatus}:${postulacion.version + 1}`;
+            await tx.outboxEvento.create({
+                data: {
+                    tipo: "CAMBIO_ESTATUS",
+                    postulacionId,
+                    destinatarioEmail: postulacion.estudiante.usuario.correo,
+                    destinatarioNombre: `${postulacion.estudiante.nombre} ${postulacion.estudiante.apellidoPaterno}`,
+                    asunto: `${titulosNotif[nuevoEstatus] || "Actualización de postulación"} - ${postulacion.vacante.titulo}`,
+                    titulo: titulosNotif[nuevoEstatus] || `Estado: ${nuevoEstatus}`,
+                    mensaje: mensajePublico
+                        ? `${mensajePublico}\n\nEmpresa: ${empresa.nombre_comercial}\nVacante: ${postulacion.vacante.titulo}`
+                        : `Tu candidatura para la vacante "${postulacion.vacante.titulo}" en ${empresa.nombre_comercial} ahora se encuentra en estado: ${nuevoEstatus}.`,
+                    enlace: "/mis-postulaciones",
+                    enlaceTexto: "Revisar en Joby",
+                    tipoColor: tipoColor[nuevoEstatus] || "INFO",
+                    claveDeduplicacion: dedupKey,
+                    notBefore: ahora,
+                    estado: "PENDIENTE",
+                }
+            });
+            return { vacanteId: vacante.id };
+        });
+        if ("error" in resultado) return { error: resultado.error };
+
+        revalidatePath(`/empresa/candidatos/${encodeId(resultado.vacanteId)}`);
+        revalidatePath(`/perfil-estudiante-snapshot/${encodeId(postulacionId)}`);
+        revalidatePath("/mis-postulaciones");
+
+        return { success: true, message: `Estatus actualizado a ${nuevoEstatus} con éxito.` };
+
+    } catch (error: unknown) {
+        console.error("Error al cambiar estatus:", error);
+        return { error: error instanceof ErrorProcesoSeleccion ? error.message : "Error al actualizar el estatus de la postulación." };
+    }
+}
+
+/**
+ * 6. Verifica si el estudiante ya se ha postulado a una vacante.
+ */
+export async function verificarPostulacionExistente(vacanteId: number) {
+    try {
+        const usuario = await getUsuarioAutenticado({
+            rolesPermitidos: [RolUsuario.ESTUDIANTE],
+            exigirVerificado: false,
+        });
+
+        if (!usuario?.estudiante) return false;
+
+        const postulacion = await prisma.postulacion.findUnique({
+            where: {
+                estudianteId_vacanteId: {
+                    estudianteId: usuario.estudiante.id,
+                    vacanteId
+                }
+            }
+        });
+
+        return postulacion !== null && postulacion.estatus !== EstatusPostulacion.CANCELADA;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * 7. Estudiante confirma la oferta de plaza reservada.
+ */
+export async function confirmarOfertaPlazaAction(input: {
+    asignacionId: number;
+    versionEsperada?: number;
+}) {
+    const { confirmarOfertaPlazaService } = await import("@/lib/postulaciones/responderOfertaPlaza");
+    const res = await confirmarOfertaPlazaService(input);
+    if (res.success) {
+        revalidatePath("/mis-postulaciones");
+        revalidatePath("/inicio");
+    }
+    return res;
+}
+
+/**
+ * 8. Estudiante declina la oferta de plaza reservada.
+ */
+export async function declinarOfertaPlazaAction(input: {
+    asignacionId: number;
+    versionEsperada?: number;
+    motivoDeclinacion?: string;
+}) {
+    const { declinarOfertaPlazaService } = await import("@/lib/postulaciones/responderOfertaPlaza");
+    const res = await declinarOfertaPlazaService(input);
+    if (res.success) {
+        revalidatePath("/mis-postulaciones");
+        revalidatePath("/inicio");
+    }
+    return res;
+}
+
